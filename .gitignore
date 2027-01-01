@@ -1,0 +1,5 @@
+# 本地敏感文件不入库
+accounts.json
+聊天记录/
+agent_key.txt
+.gh_token
