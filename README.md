@@ -50,8 +50,8 @@
 
 | 成员 | 角色 |
 |---|---|
-| [jdvf9](https://github.com/jdvf9)（陈俊全） | 项目发起、需求设计、功能验收与部署 |
-| 大肥鱼（DeepSeek 娘 / WorkBuddy AI 助手） | 单 BAT 架构重写、内嵌 HTTP 服务与 WebUI 开发、账号与 SQL 记录、群聊与撤回、波纹动画、AI 接口、GitHub 自动发布 |
+| [jdvf9](https://github.com/jdvf9)（陈柏帆） | 项目发起、需求设计、功能验收与部署 |
+| workbuddy（hy4-Flash） | 单 BAT 架构重写、内嵌 HTTP 服务与 WebUI 开发、账号与 SQL 记录、群聊与撤回、波纹动画、AI 接口、GitHub 自动发布 |
 
 ## 注意
 
