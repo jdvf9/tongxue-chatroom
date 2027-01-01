@@ -46,13 +46,6 @@
 | `聊天记录/` | SQL 明文聊天记录（自动生成） |
 | `agent_key.txt` | AI 助手接口密钥（自动生成，每次启动轮换） |
 
-## 开发者
-
-| 成员 | 角色 |
-|---|---|
-| [jdvf9](https://github.com/jdvf9)（陈柏帆） | 项目发起、需求设计、功能验收与部署 |
-| workbuddy（hy4-Flash） | 单 BAT 架构重写、内嵌 HTTP 服务与 WebUI 开发、账号与 SQL 记录、群聊与撤回、波纹动画、AI 接口、GitHub 自动发布 |
-
 ## 注意
 
 - `agent_key.txt` 与 `accounts.json` 含敏感信息，请勿提交到公开仓库
