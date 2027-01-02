@@ -102,11 +102,28 @@ function Restore-ChatLog {
                 if ($f.Count -ge 6) {
                     $gid = $f[0]
                     if (-not $script:Groups.ContainsKey($gid)) {
-                        $script:Groups[$gid] = [pscustomobject]@{ id=$gid; name=$f[1]; owner=$f[2]; joinType=$f[3]; question=$f[4]; answer=$f[5]; members=@($f[2]); pending=@(); messages=@() }
+                        $script:Groups[$gid] = [pscustomobject]@{ id=$gid; name=$f[1]; owner=$f[2]; joinType=$f[3]; question=$f[4]; answer=$f[5]; members=@($f[2]); pending=@(); messages=@(); admins=@(); notice='' }
                         if ($gid -match '(\d+)') { $n = [int]$Matches[1]; if ($n -gt $script:GroupSeq) { $script:GroupSeq = $n } }
                         $gCnt++
                     }
                 }
+            }
+        }
+        $gsf = Join-Path $script:ChatLogDir 'group_settings.sql'
+        if (Test-Path $gsf) {
+            foreach ($line in [IO.File]::ReadAllLines($gsf, [Text.Encoding]::UTF8)) {
+                $dm = [regex]::Match($line, "DELETE FROM groups WHERE id='([^']+)';")
+                if ($dm.Success) { [void]$script:Groups.Remove($dm.Groups[1].Value); continue }
+                $um = [regex]::Match($line, "UPDATE groups SET (\w+)=N?'(.*)' WHERE id='([^']+)';\s*$")
+                if (-not $um.Success) { continue }
+                $col = $um.Groups[1].Value
+                $val = ($um.Groups[2].Value -replace "''", "'")
+                $gid = $um.Groups[3].Value
+                if (-not $script:Groups.ContainsKey($gid)) { continue }
+                $g = $script:Groups[$gid]
+                if ($col -eq 'name') { $g.name = $val }
+                elseif ($col -eq 'notice') { $g.notice = $val }
+                elseif ($col -eq 'admins') { $g.admins = @($val -split ',' | Where-Object { $_ }) }
             }
         }
         $mf2 = Join-Path $script:ChatLogDir 'group_members.sql'
@@ -493,6 +510,22 @@ function Handle-Request($client, [string]$method, [string]$path, $headers, [byte
             Send-Json $client @{ ok=$true } ''
             return
         }
+        if ($method -eq 'POST' -and $route -eq '/api/v1/auth/destroy') {
+            $tok = ''
+            if ($headers.ContainsKey('authorization')) { $tok = ($headers['authorization'] -replace '(?i)^Bearer\s+', '').Trim() }
+            $usr = if ($script:Tokens.ContainsKey($tok)) { $script:Tokens[$tok] } else { '' }
+            if (-not $usr) { Send-Json $client @{ ok=$false; message='未登录或登录已过期' } '401 Unauthorized'; return }
+            [void]$script:Accounts.Remove($usr)
+            Save-Accounts
+            Log-SQL 'users' "DELETE FROM users WHERE username=$(Sql-Q $usr);"
+            $oldTokens = @($script:Tokens.Keys | Where-Object { $script:Tokens[$_] -eq $usr })
+            foreach ($ot in $oldTokens) { [void]$script:Tokens.Remove($ot) }
+            $dead = @($script:SseClients | Where-Object { $_.Token -eq $usr -or $oldTokens -contains $_.Token })
+            foreach ($sc in $dead) { try { $sc.Client.Close() } catch {}; [void]$script:SseClients.Remove($sc) }
+            W "账户：$peer 注销账号 «$usr»（已从 accounts.json 删除，所有会话下线）"
+            Send-Json $client @{ ok=$true; message='账号已注销' } ''
+            return
+        }
         Send-Json $client @{ ok=$false; message='接口不存在' } '404 Not Found'
         return
     }
@@ -675,10 +708,12 @@ function Handle-Request($client, [string]$method, [string]$path, $headers, [byte
         $opts = @((Get-Field $bodyText 'optA'), (Get-Field $bodyText 'optB'), (Get-Field $bodyText 'optC'), (Get-Field $bodyText 'optD'))
         $script:GroupSeq++
         $gid = 'g' + $script:GroupSeq
-        $g = [pscustomobject]@{ id=$gid; name=$name; owner=$owner; joinType=$jt; question=$q; options=$opts; answer=$ans; members=@($owner); pending=@(); messages=@() }
+        $g = [pscustomobject]@{ id=$gid; name=$name; owner=$owner; joinType=$jt; question=$q; options=$opts; answer=$ans; members=@($owner); pending=@(); messages=@(); admins=@(); notice='' }
         $script:Groups[$gid] = $g
         W "群聊：$peer 创建群 «$name»（加入方式：$jt）"
         Log-SQL 'groups' "INSERT INTO groups (id, name, owner, join_type, question, answer) VALUES ($(Sql-Q $gid), $(Sql-Q $name), $(Sql-Q $owner), $(Sql-Q $jt), $(Sql-Q $q), $(Sql-Q $ans));"
+        Log-SQL 'group_settings' "UPDATE groups SET admins=N'' WHERE id=$(Sql-Q $gid);"
+        Log-SQL 'group_settings' "UPDATE groups SET notice=N'' WHERE id=$(Sql-Q $gid);"
         Broadcast-Sse 'groups' (Json (Group-List))
         Broadcast-Sse 'pending' (Json (Pending-List))
         Send-Json $client @{ id=$gid; name=$name; owner=$owner; joinType=$jt; question=$q; options=$opts } '201 Created'
@@ -776,6 +811,75 @@ function Handle-Request($client, [string]$method, [string]$path, $headers, [byte
         return
     }
 
+    if ($route -like '/api/v1/groups/*/manage' -and $method -eq 'POST') {
+        $gid = $route.Split('/')[4]
+        if (-not $script:Groups.ContainsKey($gid)) { Send-Json $client @{ error='群聊不存在' } '404 Not Found'; return }
+        $g = $script:Groups[$gid]
+        $act = Get-Field $bodyText 'action'
+        $isOwner = ($g.owner -eq $authUser)
+        $isAdmin = (@($g.admins) -contains $authUser)
+        if (-not $isOwner -and (@($g.members) -notcontains $authUser)) {
+            Send-Json $client @{ error='请先加入该群聊' } '403 Forbidden'; return
+        }
+        if ($act -eq 'disband') {
+            if (-not $isOwner) { Send-Json $client @{ error='仅群主可解散群聊' } '403 Forbidden'; return }
+            [void]$script:Groups.Remove($gid)
+            W "群聊：群主 «$authUser» 解散群 «$($g.name)»"
+            Log-SQL 'group_settings' "DELETE FROM groups WHERE id=$(Sql-Q $gid);"
+            Broadcast-Sse 'groups' (Json (Group-List))
+            Broadcast-Sse 'pending' (Json (Pending-List))
+            Broadcast-Sse 'disband' (Json @{ groupId=$gid; name=$g.name })
+            Send-Json $client @{ ok=$true; message="已解散群聊（$($g.name)）" } ''
+            return
+        }
+        if ($act -eq 'admin') {
+            if (-not $isOwner) { Send-Json $client @{ error='仅群主可设置管理员' } '403 Forbidden'; return }
+            $target = Get-Field $bodyText 'target'
+            $approve = Get-Field $bodyText 'approve'
+            if (@($g.members) -notcontains $target) { Send-Json $client @{ error='该用户不在群内' } '400 Bad Request'; return }
+            $admins = @($g.admins)
+            if ($approve -eq 'true') {
+                if ($admins -notcontains $target) { $admins += $target }
+            } else {
+                $keptAdmins = @(); foreach ($a in $admins) { if ($a -ne $target) { $keptAdmins += $a } }; $admins = $keptAdmins
+            }
+            $g.admins = $admins
+            $adminStr = ($admins -join ',')
+            W "群聊：群主 «$authUser» $(if($approve -eq 'true'){'任命'}else{'撤销'}) «$target» 为 «$($g.name)» 管理员"
+            Log-SQL 'group_settings' "UPDATE groups SET admins=$(Sql-Q $adminStr) WHERE id=$(Sql-Q $gid);"
+            Broadcast-Sse 'groups' (Json (Group-List))
+            Send-Json $client @{ ok=$true; admins=$admins } ''
+            return
+        }
+        if ($act -eq 'rename') {
+            if (-not $isOwner -and -not $isAdmin) { Send-Json $client @{ error='仅群主或管理员可修改群名' } '403 Forbidden'; return }
+            $newName = (Get-Field $bodyText 'name').Trim()
+            if (-not $newName) { Send-Json $client @{ error='群名不能为空' } '400 Bad Request'; return }
+            $oldName = $g.name
+            $g.name = $newName
+            W "群聊：«$authUser» 将群 «$oldName» 改名为 «$newName»"
+            Log-SQL 'group_settings' "UPDATE groups SET name=$(Sql-Q $newName) WHERE id=$(Sql-Q $gid);"
+            Broadcast-Sse 'groups' (Json (Group-List))
+            Broadcast-Sse 'group_notice' (Json @{ groupId=$gid; type='rename'; by=$authUser; value=$newName })
+            Send-Json $client @{ ok=$true; name=$newName } ''
+            return
+        }
+        if ($act -eq 'notice') {
+            if (-not $isOwner -and -not $isAdmin) { Send-Json $client @{ error='仅群主或管理员可发布公告' } '403 Forbidden'; return }
+            $notice = (Get-Field $bodyText 'notice').Trim()
+            if ($notice.Length -gt 500) { $notice = $notice.Substring(0, 500) }
+            $g.notice = $notice
+            W "群聊：«$authUser» $(if($notice){'发布公告'}else{'清空公告'}) «$($g.name)»"
+            Log-SQL 'group_settings' "UPDATE groups SET notice=$(Sql-Q $notice) WHERE id=$(Sql-Q $gid);"
+            Broadcast-Sse 'groups' (Json (Group-List))
+            Broadcast-Sse 'group_notice' (Json @{ groupId=$gid; type='notice'; by=$authUser; value=$notice })
+            Send-Json $client @{ ok=$true; notice=$notice } ''
+            return
+        }
+        Send-Json $client @{ error='未知管理操作' } '400 Bad Request'
+        return
+    }
+
     if ($route -eq '/api/v1/clear' -and $method -eq 'POST') {
         $script:Devices.Clear(); $script:Messages.Clear(); $script:Files.Clear(); $script:Groups.Clear()
         W "虚拟/测试数据：$peer 已清空设备、消息、文件与群聊缓存"
@@ -795,6 +899,7 @@ function Group-List {
         $arr += [pscustomobject]@{
             id=$g.id; name=$g.name; owner=$g.owner; joinType=$g.joinType
             question=$g.question; options=@($g.options); members=@($g.members); pending=@($g.pending)
+            admins=@($g.admins); notice=([string]$g.notice)
             memberCount=@($g.members).Count; pendingCount=@($g.pending).Count
         }
     }
@@ -868,6 +973,8 @@ body{font-family:"Microsoft YaHei",system-ui,sans-serif;background:#070E16;color
 .login-waves{position:fixed;inset:0;z-index:0;pointer-events:none;overflow:hidden;color:var(--line-color)}
 .login-waves svg{display:block;width:100%;height:100%}
 .login-waves path{fill:none;stroke:currentColor;stroke-width:1px;stroke-opacity:.5}
+/* 关闭动态壁纸：纯色 #070E16 背景，不显示波纹线条与登录扩散 */
+body.wallpaper-off .login-waves,body.wallpaper-off .check-reveal{display:none !important}
 /* 登录成功：绿色线条从中心重新扩散至周围，扩散同时在中央画绿色对勾 */
 .login-waves.reveal{animation:wave-spread .95s cubic-bezier(.16,1,.3,1) both}
 @keyframes wave-spread{0%{clip-path:circle(0px at 50% 50%);opacity:0}16%{opacity:1}to{clip-path:circle(150% at 50% 50%);opacity:1}}
@@ -882,7 +989,9 @@ body{font-family:"Microsoft YaHei",system-ui,sans-serif;background:#070E16;color
 @keyframes check-draw{0%{stroke-dashoffset:80}to{stroke-dashoffset:0}}
 @keyframes check-fade{0%{opacity:1}70%{opacity:1}to{opacity:0}}
 /* 唯一透明毛玻璃窗框：标题 / 用户 / 群聊 / 消息 / 文件传输全部融合在此 */
-.glass-shell{position:relative;z-index:1;width:min(1240px,96vw);height:min(860px,94vh);display:flex;flex-direction:column;border-radius:18px;overflow:hidden;background:color-mix(in oklab,var(--card) var(--glass-alpha,62%),transparent);backdrop-filter:blur(26px) saturate(150%);-webkit-backdrop-filter:blur(26px) saturate(150%);border:1px solid color-mix(in oklab,var(--foreground) 16%,transparent);box-shadow:0 26px 80px -24px rgba(0,0,0,.5),inset 0 1px 0 color-mix(in oklab,#fff 26%,transparent)}
+.glass-shell{position:relative;z-index:1;width:min(1240px,96vw);height:min(860px,94vh);display:flex;flex-direction:column;border-radius:18px;overflow:hidden;background:color-mix(in oklab,var(--card) var(--glass-alpha,62%),transparent);backdrop-filter:blur(26px) saturate(150%);-webkit-backdrop-filter:blur(26px) saturate(150%);border:1px solid color-mix(in oklab,var(--foreground) 16%,transparent);box-shadow:0 26px 80px -24px rgba(0,0,0,.5),inset 0 1px 0 color-mix(in oklab,#fff 26%,transparent);transition:transform .34s cubic-bezier(.16,1,.3,1)}
+/* 进入副窗口或登录时，主窗口整体向左让位，关闭后向右滑回（苹果式） */
+body.modal-open #shell,body.auth-open #shell{transform:translateX(-14%)}
 .shell-head{padding:12px 18px;display:flex;align-items:center;gap:12px;flex-wrap:wrap;border-bottom:1px solid color-mix(in oklab,var(--foreground) 10%,transparent);background:color-mix(in oklab,var(--background) 16%,transparent)}
 .shell-head h1{font-size:17px;font-weight:600;letter-spacing:.5px;color:var(--text)}
 .badge{background:color-mix(in oklab,var(--primary) 16%,transparent);color:var(--primary);padding:3px 9px;border-radius:6px;font-size:12px}
@@ -918,9 +1027,11 @@ button.ghost{background:color-mix(in oklab,var(--blue) 16%,transparent);color:va
 .file small{color:var(--sub);display:block}
 .file a{color:var(--blue);text-decoration:none;font-size:12px;flex:none}
 #status{padding:8px 14px;color:var(--sub);font-size:12px;border-top:1px solid color-mix(in oklab,var(--foreground) 10%,transparent)}
-.guide{position:fixed;inset:0;background:transparent;display:flex;align-items:center;justify-content:center;z-index:99;padding:20px}
+.guide{position:fixed;inset:0;background:transparent;display:flex;align-items:center;justify-content:center;z-index:120;padding:20px;opacity:0;pointer-events:none;transition:opacity .3s ease}
+.guide.show{opacity:1;pointer-events:auto}
 .guide[hidden]{display:none}
-.guide-card{position:relative;z-index:100;background:color-mix(in oklab,var(--card) var(--glass-alpha,62%),transparent);backdrop-filter:blur(26px) saturate(150%);-webkit-backdrop-filter:blur(26px) saturate(150%);border:1px solid color-mix(in oklab,var(--foreground) 16%,transparent);border-radius:18px;padding:28px;width:min(460px,100%);box-shadow:0 26px 80px -24px rgba(0,0,0,.5),inset 0 1px 0 color-mix(in oklab,#fff 26%,transparent)}
+.guide-card{position:relative;z-index:121;background:color-mix(in oklab,var(--card) var(--glass-alpha,62%),transparent);backdrop-filter:blur(26px) saturate(150%);-webkit-backdrop-filter:blur(26px) saturate(150%);border:1px solid color-mix(in oklab,var(--foreground) 16%,transparent);border-radius:18px;padding:28px;width:min(460px,100%);box-shadow:0 26px 80px -24px rgba(0,0,0,.5),inset 0 1px 0 color-mix(in oklab,#fff 26%,transparent);transform:translateX(100%);transition:transform .34s cubic-bezier(.16,1,.3,1)}
+.guide.show .guide-card{transform:translateX(0)}
 .guide-card h2{font-size:19px;color:var(--text);margin-bottom:12px;line-height:1.5;font-weight:600}
 .guide-card p{font-size:12px;color:var(--sub);line-height:1.85;margin-bottom:20px}
 .guide-row{display:flex;gap:8px}
@@ -928,25 +1039,44 @@ button.ghost{background:color-mix(in oklab,var(--blue) 16%,transparent);color:va
 .guide-row input:focus{border-color:var(--blue)}
 .guide-tip{font-size:11px;color:var(--sub);margin-top:10px;min-height:16px}
 .icon-btn{display:inline-flex;align-items:center;justify-content:center;padding:7px 9px}
-.modal{position:fixed;inset:0;background:transparent;display:flex;align-items:center;justify-content:center;z-index:98;padding:20px}
+.modal{position:fixed;inset:0;background:transparent;display:flex;align-items:center;justify-content:center;z-index:98;padding:20px;opacity:0;pointer-events:none;transition:opacity .32s ease}
+.modal.show{opacity:1;pointer-events:auto}
 .modal[hidden]{display:none}
-/* 打开弹窗（设置/群聊等）时，把后面的主窗格直接清掉 */
-body.modal-open #shell{display:none}
-.modal-card{position:relative;z-index:100;background:var(--card);border:1px solid color-mix(in oklab,var(--foreground) 18%,transparent);border-radius:14px;width:min(420px,100%);box-shadow:0 24px 70px -18px rgba(0,0,0,.72),inset 0 1px 0 color-mix(in oklab,#fff 6%,transparent);overflow:hidden}
+.modal-card{position:relative;z-index:100;background:var(--card);border:1px solid color-mix(in oklab,var(--foreground) 18%,transparent);border-radius:14px;width:min(420px,100%);box-shadow:0 24px 70px -18px rgba(0,0,0,.72),inset 0 1px 0 color-mix(in oklab,#fff 6%,transparent);overflow:hidden;transform:translateX(100%);transition:transform .34s cubic-bezier(.16,1,.3,1)}
+.modal.show .modal-card{transform:translateX(0)}
+/* 加号第一菜单：微信式就地弹出的液态玻璃浮层 */
+.popover{position:fixed;z-index:110;width:214px;padding:14px;border-radius:14px;background:color-mix(in oklab,var(--card) 76%,transparent);backdrop-filter:blur(28px) saturate(180%);-webkit-backdrop-filter:blur(28px) saturate(180%);border:1px solid color-mix(in oklab,#fff 22%,transparent);box-shadow:0 20px 50px -12px rgba(0,0,0,.6),inset 0 1px 0 color-mix(in oklab,#fff 26%,transparent);opacity:0;transform:translateY(-8px) scale(.96);transform-origin:top right;transition:opacity .2s,transform .22s cubic-bezier(.16,1,.3,1)}
+.popover[hidden]{display:none}
+.popover.show{opacity:1;transform:translateY(0) scale(1)}
+.pop-head{font-size:12px;color:var(--sub);margin-bottom:10px}
+.pop-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+.pop-tile{background:color-mix(in oklab,var(--blue) 12%,transparent);color:var(--text);display:flex;flex-direction:column;align-items:center;gap:6px;padding:10px 4px;font-size:11px;border-radius:10px}
+.pop-ico{width:30px;height:30px;border-radius:9px;display:flex;align-items:center;justify-content:center;background:color-mix(in oklab,var(--blue) 26%,transparent);color:var(--blue);font-size:17px}
 .modal-head{padding:16px 20px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between}
 .modal-head h2{font-size:16px;color:var(--text);font-weight:600}
 .modal-head .close{background:none;color:var(--sub);font-size:20px;padding:0 4px;line-height:1}
 .modal-body{padding:18px 20px}
 .row{margin-bottom:16px;display:flex;flex-direction:column;gap:7px}
 .row label{font-size:12px;color:var(--sub)}
-.row select,.row input{background:var(--bg);border:1px solid var(--line);color:var(--text);border-radius:8px;padding:8px 10px;font-size:13px;outline:none}
-.row select:focus,.row input:focus{border-color:var(--blue)}
+.row select,.row input,.row textarea{background:var(--bg);border:1px solid var(--line);color:var(--text);border-radius:8px;padding:8px 10px;font-size:13px;outline:none}
+.row textarea{resize:vertical;line-height:1.5}
+.row select:focus,.row input:focus,.row textarea:focus{border-color:var(--blue)}
+#groupBar{padding:8px 12px;border-bottom:1px solid color-mix(in oklab,var(--foreground) 10%,transparent);display:flex;flex-direction:column;gap:6px}
+#groupNotice{background:color-mix(in oklab,var(--blue) 12%,transparent);border:1px solid color-mix(in oklab,var(--blue) 28%,transparent);border-radius:8px;padding:8px 10px;font-size:12px;line-height:1.6;white-space:pre-wrap}
+#groupNotice b{color:var(--blue)}
+.mini{padding:5px 10px;font-size:12px;align-self:flex-start}
+#gmMembers{max-height:220px;border:1px solid var(--line);border-radius:8px;overflow-y:auto}
+#gmMembers .join-row:last-child{border-bottom:none}
 .row-in{display:flex;gap:8px}
 .row-in input{flex:1}
 .ro{font-size:12px;color:var(--text);background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px 10px}
 .hint{font-size:11px;color:var(--sub);line-height:1.7;min-height:16px}
 .notice{background:color-mix(in oklab,var(--blue) 28%,transparent);color:var(--blue)}
-.icon-btn#openPlus{font-size:20px;font-weight:600;line-height:1;padding:5px 11px}
+#openPlus{font-size:17px;font-weight:600;line-height:1;padding:2px 7px;border-radius:6px;display:inline-flex;align-items:center;justify-content:center}
+#openPlus:hover{background:color-mix(in oklab,var(--blue) 18%,transparent)}
+.mob-back{display:none}
+#mobFloat{display:none}
+.mob-files{display:none}
 .subhead{border-top:1px solid color-mix(in oklab,var(--foreground) 10%,transparent)}
 .list.users{flex:0 0 38%}
 .list.groups{flex:1;border-top:1px solid color-mix(in oklab,var(--foreground) 10%,transparent)}
@@ -958,7 +1088,27 @@ body.modal-open #shell{display:none}
 .opt-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
 .auth-tabs{display:flex;gap:8px;margin-bottom:16px}
 .auth-tabs button{flex:1}
-@media(max-width:720px){.glass-shell{overflow:auto}.shell-body{display:flex;flex-direction:column;overflow:auto}.pane{border-right:none;border-bottom:1px solid color-mix(in oklab,var(--foreground) 10%,transparent);min-height:240px}.pane:last-child{min-height:180px}}
+/* 手机端：微信式「聊天人列表 ↔ 聊天显示」双主界面，整页左右滑 */
+@media(max-width:720px){
+  body{padding:0}
+  .glass-shell{width:100vw;height:100dvh;border-radius:0;border:none;overflow:hidden}
+  .pane:first-child{overflow-y:auto}
+  .pane:first-child .list.users,.pane:first-child .list.groups{flex:0 0 auto;overflow:visible}
+  .shell-head{padding:10px 14px;gap:8px}
+  .shell-head h1{font-size:15px}
+  .shell-body{display:flex;flex-direction:row;flex-wrap:nowrap;overflow:visible;transform:translateX(0);transition:transform .34s cubic-bezier(.16,1,.3,1)}
+  .shell-body>.pane{flex:0 0 100%;width:100%;min-height:0;border-right:none}
+  body.mobile-page-1 .shell-body{transform:translateX(-100%)}
+  body.mobile-page-2 .shell-body{transform:translateX(-200%)}
+  .pane h2{align-items:center;gap:8px}
+  .mob-back{display:inline-flex;color:var(--blue);font-size:13px;cursor:pointer;flex:none;padding:2px 4px}
+  .pane h2 #target{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+  .mob-files{display:flex}
+  #mobFloat{display:flex;position:fixed;top:72px;right:16px;z-index:40;gap:8px;padding:6px;border-radius:999px;background:color-mix(in oklab,var(--card) 64%,transparent);backdrop-filter:blur(26px) saturate(180%);-webkit-backdrop-filter:blur(26px) saturate(180%);border:1px solid color-mix(in oklab,#fff 24%,transparent);box-shadow:0 12px 32px rgba(0,0,0,.4),inset 0 1px 0 color-mix(in oklab,#fff 30%,transparent);transition:opacity .25s,transform .25s}
+  #mobFloat #openSettings,#mobFloat #openPlus{width:38px;height:38px;border-radius:50%;padding:0;background:color-mix(in oklab,var(--blue) 20%,transparent);color:var(--blue);display:inline-flex;align-items:center;justify-content:center}
+  body:not(.mobile-page-0) #mobFloat,body.modal-open #mobFloat,body.auth-open #mobFloat{opacity:0;pointer-events:none;transform:translateY(-8px)}
+  body.modal-open #shell,body.auth-open #shell{transform:none}
+}
 </style>
 </head>
 <body>
@@ -971,51 +1121,50 @@ body.modal-open #shell{display:none}
 <span class="badge" id="addr">连接中…</span>
 <span class="badge notice" id="notice" hidden></span>
 <span class="spacer"></span>
-<button class="ghost icon-btn" id="openPlus" title="创建 / 加入群聊" aria-label="群聊操作">+</button>
 <button class="ghost icon-btn" id="openSettings" title="设置" aria-label="设置"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.6a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></button>
 </div>
 <div class="shell-body">
 <section class="pane">
 <h2>用户 <span id="refresh">刷新</span></h2>
 <div class="list users" id="devices"></div>
-<h2 class="subhead">群聊</h2>
+<h2 class="subhead">群聊 <span id="openPlus" title="创建 / 加入群聊">+</span></h2>
 <div class="list groups" id="groups"></div>
+<div class="dev mob-files" id="mobFilesEntry"><span class="dot"></span><div>文件传输<small>查看与上传文件</small></div></div>
 <div id="status">实时通道连接中…</div>
 </section>
 <section class="pane">
-<h2>消息 <span id="target">目标：所有人</span></h2>
+<h2><span class="mob-back" data-back>‹ 返回</span>消息 <span id="target">目标：所有人</span></h2>
+<div id="groupBar" hidden><div id="groupNotice" hidden></div><button class="ghost mini" id="btnGroupManage">成员 / 群管理</button></div>
 <div id="chat"></div>
 <div class="composer"><input id="input" placeholder="输入消息，回车发送…"><button id="send">发送</button></div>
 </section>
 <section class="pane">
-<h2>文件传输</h2>
-<div class="up"><label>点击选择文件上传（仅内存暂存）<input type="file" id="file"></label></div>
+<h2><span class="mob-back" data-back>‹ 返回</span>文件传输</h2>
+<div class="up"><label>点击选择或粘贴文件上传（任意格式）<input type="file" id="file"></label></div>
 <div class="list" id="files"></div>
 </section>
 </div>
 </div>
+<div id="mobFloat" aria-label="快捷操作"></div>
 <div class="modal" id="settings" hidden>
 <div class="modal-card">
 <div class="modal-head"><h2>设置</h2><button class="close" id="closeSettings" title="关闭">×</button></div>
 <div class="modal-body">
-<div class="row"><label>界面主题色</label><span class="ro">账号名即昵称，无需设置</span></div>
-<div class="row"><label>线条颜色</label><select id="lineColor"><option value="green">翠绿</option><option value="theme">主题蓝</option><option value="aurora">极光青</option><option value="sky">晴空蓝</option><option value="sunset">日落橙</option><option value="forest">森野绿</option><option value="rose">霞光粉</option><option value="violet">星云紫</option></select></div>
-<div class="row"><label>波纹动效</label><select id="waveFx"><option value="on">开启（鼠标交互）</option><option value="off">关闭</option></select></div>
+<div class="row"><label>动态壁纸</label><select id="waveFx"><option value="on">开启</option><option value="off">关闭</option></select></div>
 <div class="row"><label>服务地址</label><span class="ro" id="setAddr"></span></div>
 <div class="row"><label>账户</label><button class="ghost" id="logoutBtn">退出登录</button></div>
+<div class="row"><label>注销账号</label><button class="ghost" id="destroyBtn">永久删除当前账号</button></div>
 <div class="row"><label>群主审核</label><button class="ghost" id="openReview">查看待审核申请</button></div>
-<div class="row"><label>内存缓存</label><button class="ghost" id="clearCache">清空设备 / 消息 / 文件 / 群聊</button></div>
-<div class="hint" id="setTip">数据仅存内存，关闭服务即清空，不写入任何文件。</div>
+<div class="hint" id="setTip">聊天记录以 SQL 明文保存于服务端「聊天记录」目录；注销账号不可恢复。</div>
 </div>
 </div>
 </div>
-<div class="modal" id="plusMenu" hidden>
-<div class="modal-card small">
-<div class="modal-head"><h2>群聊</h2><button class="close" data-close="plusMenu" title="关闭">×</button></div>
-<div class="modal-body">
-<button class="wide" id="btnCreate">创建群聊</button>
-<button class="wide ghost" id="btnJoin">加入群聊</button>
-</div>
+<div class="popover" id="plusMenu" hidden>
+<div class="pop-head">快捷操作</div>
+<div class="pop-grid">
+<button class="pop-tile" id="btnCreate"><span class="pop-ico">＋</span>创建群聊</button>
+<button class="pop-tile" id="btnJoin"><span class="pop-ico">⊞</span>加入群聊</button>
+<button class="pop-tile" id="btnUploadPop"><span class="pop-ico">⇪</span>上传文件</button>
 </div>
 </div>
 <div class="modal" id="createModal" hidden>
@@ -1057,6 +1206,18 @@ body.modal-open #shell{display:none}
 <div class="list" id="reviewList" style="max-height:320px"></div>
 </div>
 </div>
+<div class="modal" id="groupModal" hidden>
+<div class="modal-card">
+<div class="modal-head"><h2 id="gmTitle">群聊管理</h2><button class="close" data-close="groupModal" title="关闭">×</button></div>
+<div class="modal-body">
+<div class="row" id="gmNameRow"><label>群聊名称</label><div class="row-in"><input id="gmName" maxlength="20"><button class="mini" id="gmRename">改名</button></div></div>
+<div class="row"><label>群公告</label><textarea id="gmNotice" rows="3" maxlength="500" placeholder="输入群公告，留空则清空"></textarea><div class="row-in" id="gmNoticeBtnRow"><button class="mini" id="gmNoticeBtn">发布公告</button></div></div>
+<div class="row"><label>成员列表</label><div class="list" id="gmMembers"></div></div>
+<div class="hint" id="gmTip"></div>
+<div class="row-in"><button class="ghost mini" id="gmDisband">解散群聊</button></div>
+</div>
+</div>
+</div>
 <div class="guide" id="auth" hidden>
 <div class="guide-card">
 <h2 id="authTitle">登录同学聊天室</h2>
@@ -1077,28 +1238,56 @@ $('#addr').textContent=location.host;
 /* ===== SnowLuma 波纹线条引擎（底色固定 #070E16，仅线条可调） ===== */
 var mqReduce=window.matchMedia('(prefers-reduced-motion: reduce)');
 var syncWaves=function(){};
-var LINE_COLORS={theme:'#6ba3ff',green:'#34d399',aurora:'#22d3ee',sky:'#0ea5e9',sunset:'#f97316',forest:'#10b981',rose:'#fb7185',violet:'#a855f7'};
-function applyLineColor(){
-  var c=localStorage.getItem('sl_linecolor')||'theme';
-  document.documentElement.style.setProperty('--line-color',LINE_COLORS[c]||LINE_COLORS.theme);
+function applyWallpaper(){
+  var off=localStorage.getItem('sl_wavefx')==='off';
+  $('#waveFx').value=off?'off':'on';
+  document.body.classList.toggle('wallpaper-off',off);
 }
 function playWaveReveal(){
+  if(localStorage.getItem('sl_wavefx')==='off')return;
   var w=$('#loginWaves'), c=$('#checkReveal');
   w.classList.remove('reveal'); c.classList.remove('reveal');
   void w.offsetWidth;
   document.documentElement.style.setProperty('--line-color','#34d399');
   w.classList.add('reveal');
   if(c){c.classList.add('reveal'); setTimeout(function(){c.classList.remove('reveal')},1450)}
-  setTimeout(applyLineColor,980);
+  setTimeout(function(){document.documentElement.style.removeProperty('--line-color')},980);
 }
-$('#lineColor').value=localStorage.getItem('sl_linecolor')||'theme';
-$('#waveFx').value=localStorage.getItem('sl_wavefx')||'on';
-applyLineColor();
-$('#lineColor').onchange=function(){localStorage.setItem('sl_linecolor',this.value);applyLineColor()};
-$('#waveFx').onchange=function(){localStorage.setItem('sl_wavefx',this.value);syncWaves()};
-/* 任意弹窗打开时隐藏主窗格，关闭后恢复 */
+applyWallpaper();
+$('#waveFx').onchange=function(){localStorage.setItem('sl_wavefx',this.value);applyWallpaper();syncWaves()};
+/* 副窗口苹果式左右滑入滑出：主窗口向左让位，关闭后向右滑回 */
+var SLIDE_MS=340;
 var syncModalLayer=function(){document.body.classList.toggle('modal-open',!!document.querySelector('.modal:not([hidden])'))};
 if(window.MutationObserver){new MutationObserver(syncModalLayer).observe(document.body,{attributes:true,subtree:true,attributeFilter:['hidden']})}
+function openModal(id){
+  var el=document.getElementById(id);if(!el)return;
+  clearTimeout(el._t);
+  if(!el.hidden){el.classList.add('show');return}
+  closePlusMenu();
+  el.hidden=false;void el.offsetWidth;el.classList.add('show');
+  syncModalLayer();
+}
+function closeModal(id){
+  var el=document.getElementById(id);if(!el||el.hidden)return;
+  el.classList.remove('show');
+  clearTimeout(el._t);
+  el._t=setTimeout(function(){el.hidden=true;syncModalLayer()},SLIDE_MS);
+}
+function closePlusMenu(){var m=$('#plusMenu');if(!m.hidden){m.classList.remove('show');m.hidden=true}}
+function togglePlusMenu(){
+  var m=$('#plusMenu');
+  if(!m.hidden){closePlusMenu();return}
+  var r=$('#openPlus').getBoundingClientRect(),w=214;
+  var left=Math.min(Math.max(10,r.right-w),window.innerWidth-w-10);
+  var top=r.bottom+10;
+  if(top+160>window.innerHeight)top=Math.max(10,r.top-166);
+  m.style.left=left+'px';m.style.top=top+'px';
+  m.hidden=false;void m.offsetWidth;m.classList.add('show');
+}
+document.addEventListener('click',function(e){
+  var m=$('#plusMenu');if(m.hidden)return;
+  if(!m.contains(e.target)&&e.target!==$('#openPlus')&&!$('#openPlus').contains(e.target))closePlusMenu();
+});
 /* SnowLuma login-waves：3D Perlin 噪声 + 鼠标速度场 SVG 波纹 */
 function WaveGrad(x,y,z){this.x=x;this.y=y;this.z=z}
 WaveGrad.prototype.dot2=function(x,y){return this.x*x+this.y*y};
@@ -1197,16 +1386,25 @@ var groups=[];
 var joinCtx=null;
 var noticeTimer=null;
 function showNotice(txt){var n=$('#notice');n.textContent=txt;n.hidden=false;clearTimeout(noticeTimer);noticeTimer=setTimeout(function(){n.hidden=true},6000)}
-document.querySelectorAll('[data-close]').forEach(function(b){b.onclick=function(){$('#'+b.getAttribute('data-close')).hidden=true}});
-$('#openSettings').onclick=function(){$('#setTip').textContent='数据仅存内存，关闭服务即清空，不写入任何文件。';$('#settings').hidden=false};
-$('#closeSettings').onclick=function(){$('#settings').hidden=true};
-$('#settings').onclick=function(e){if(e.target===this)this.hidden=true};
-document.addEventListener('keydown',function(e){if(e.key==='Escape')$('#settings').hidden=true});
-var confirmClear=false;
-$('#clearCache').onclick=function(){
-  if(!confirmClear){confirmClear=true;$('#clearCache').textContent='再点一次确认清空';setTimeout(function(){confirmClear=false;$('#clearCache').textContent='清空设备 / 消息 / 文件 / 群聊'},4000);return}
-  confirmClear=false;$('#clearCache').textContent='清空设备 / 消息 / 文件 / 群聊';
-  api('/api/v1/clear',{method:'POST'}).then(function(){$('#chat').innerHTML='';session={type:'all',id:'',name:'所有人'};$('#target').textContent='目标：所有人';renderDevices();renderFiles();renderGroups();$('#settings').hidden=true});
+document.querySelectorAll('[data-close]').forEach(function(b){b.onclick=function(){closeModal(b.getAttribute('data-close'))}});
+document.querySelectorAll('.modal').forEach(function(m){m.onclick=function(e){if(e.target===m)closeModal(m.id)}});
+$('#openSettings').onclick=function(){openModal('settings')};
+$('#closeSettings').onclick=function(){closeModal('settings')};
+document.addEventListener('keydown',function(e){
+  if(e.key!=='Escape')return;
+  closePlusMenu();
+  var ms=document.querySelectorAll('.modal:not([hidden])');
+  if(ms.length)closeModal(ms[ms.length-1].id);
+});
+var confirmDestroy=false;
+$('#destroyBtn').onclick=function(){
+  if(!confirmDestroy){confirmDestroy=true;$('#destroyBtn').textContent='再点一次确认永久注销（不可恢复）';setTimeout(function(){confirmDestroy=false;$('#destroyBtn').textContent='永久删除当前账号'},5000);return}
+  confirmDestroy=false;$('#destroyBtn').textContent='永久删除当前账号';
+  api('/api/v1/auth/destroy',{method:'POST'}).then(function(r){
+    if(!r.ok){$('#setTip').textContent=r.message||'注销失败';return}
+    localStorage.removeItem('sl_token');localStorage.removeItem('sl_user');localStorage.removeItem('sl_nick');
+    location.reload();
+  });
 };
 function api(p,opt){opt=opt||{};opt.headers=opt.headers||{};var tk=localStorage.getItem('sl_token');if(tk)opt.headers['Authorization']='Bearer '+tk;return fetch(p,opt).then(function(r){if(r.status===401&&p.indexOf('/api/v1/auth/')<0){localStorage.removeItem('sl_token');location.reload();return {}}return r.json()})}
 function saveNick(){
@@ -1215,6 +1413,15 @@ function saveNick(){
   api('/api/v1/devices',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:uid,name:v})});
 }
 var authMode='login';
+/* 登录层位于主窗口之上，进入/退出时同样做左右滑动 */
+function showAuth(){
+  var a=$('#auth');clearTimeout(a._t);a.hidden=false;void a.offsetWidth;a.classList.add('show');
+  document.body.classList.add('auth-open');
+}
+function hideAuth(){
+  var a=$('#auth');a.classList.remove('show');document.body.classList.remove('auth-open');
+  clearTimeout(a._t);a._t=setTimeout(function(){a.hidden=true},SLIDE_MS);
+}
 function setAuthMode(m){
   authMode=m;
   $('#authTitle').textContent=m==='login'?'登录同学聊天室':'注册同学聊天室';
@@ -1234,7 +1441,7 @@ $('#authSubmit').onclick=function(){
     if(!r.ok){$('#authTip').textContent=r.message;return}
     localStorage.setItem('sl_token',r.token);localStorage.setItem('sl_user',r.user);
     nick=r.user;localStorage.setItem('sl_nick',nick);localStorage.setItem('sl_onboarded','1');
-    $('#auth').hidden=true;
+    hideAuth();
     startApp();
     playWaveReveal();
   });
@@ -1256,7 +1463,7 @@ function renderDevices(){
       var el=document.createElement('div');
       el.className='dev'+((session.type==='all'&&d.id===uid)||(session.type==='user'&&session.name===d.name)?' active':'');
       el.innerHTML='<span class="dot"></span><div>'+esc(d.name)+(d.id===uid?'（我）':'')+'<small>'+esc(d.ip||'')+' · '+esc(d.lastSeen||'')+'</small></div>';
-      el.onclick=function(){if(d.id===uid){selectSession('all','','所有人')}else{selectSession('user',d.id,d.name)}};
+      el.onclick=function(){if(d.id===uid){selectSession('all','','所有人')}else{selectSession('user',d.id,d.name)};mobileGo(1)};
       box.appendChild(el);
     });
   });
@@ -1292,6 +1499,7 @@ function selectSession(type,id,name){
   session={type:type,id:id,name:name};
   $('#target').textContent=(type==='group'?'群聊：':'目标：')+(name||'所有人');
   $('#chat').innerHTML='';
+  renderGroupBar();
   if(type==='group'){
     api('/api/v1/groups/'+id+'/messages').then(function(ms){(ms||[]).forEach(addGroupMsg)});
   }else{
@@ -1318,30 +1526,142 @@ function send(){
 $('#send').onclick=send;
 $('#input').onkeydown=function(e){if(e.key==='Enter')send()};
 $('#refresh').onclick=function(){renderDevices();renderFiles();renderGroups()};
+function uploadFile(f,nameOverride){
+  var nm=nameOverride||f.name||('粘贴文件-'+Date.now()+'.bin');
+  return fetch('/api/v1/upload?name='+encodeURIComponent(nm),{method:'POST',headers:{'Content-Type':'application/octet-stream','X-File-Name':encodeURIComponent(nm),'Authorization':'Bearer '+(localStorage.getItem('sl_token')||'')},body:f})
+    .then(function(r){return r.json()}).then(function(r){renderFiles();return r});
+}
 $('#file').onchange=function(e){
-  var f=e.target.files[0];if(!f)return;
-  fetch('/api/v1/upload?name='+encodeURIComponent(f.name),{method:'POST',headers:{'Content-Type':'application/octet-stream','X-File-Name':encodeURIComponent(f.name),'Authorization':'Bearer '+(localStorage.getItem('sl_token')||'')},body:f})
-    .then(function(r){return r.json()}).then(function(){renderFiles()});
+  var fs=e.target.files;if(!fs||!fs.length)return;
+  Array.prototype.forEach.call(fs,function(f){uploadFile(f)});
   e.target.value='';
 };
-function closeModal(id){$('#'+id).hidden=true}
+$('#input').addEventListener('paste',function(e){
+  var fs=e.clipboardData&&e.clipboardData.files;
+  if(!fs||!fs.length)return;
+  e.preventDefault();
+  Array.prototype.forEach.call(fs,function(f){
+    var nm=f.name||('粘贴文件-'+Date.now()+'.bin');
+    uploadFile(f,nm).then(function(){showNotice('已上传粘贴文件：'+nm)});
+  });
+});
+/* 手机端：整页左右滑切换（聊天人列表 ↔ 聊天显示 / 文件），返回支持左右滑手势 */
+var mobilePage=0;
+function mobileGo(i){
+  mobilePage=i;
+  document.body.classList.remove('mobile-page-0','mobile-page-1','mobile-page-2');
+  document.body.classList.add('mobile-page-'+i);
+  if(i===2)renderFiles();
+}
+document.querySelectorAll('[data-back]').forEach(function(b){b.onclick=function(){mobileGo(0)}});
+$('#mobFilesEntry').onclick=function(){mobileGo(2)};
+var homeSettings=$('#openSettings').parentNode,nextSettings=$('#openSettings').nextSibling;
+var homePlus=$('#openPlus').parentNode,nextPlus=$('#openPlus').nextSibling;
+function layoutButtons(){
+  var mob=window.innerWidth<=720;
+  if(mob){
+    if($('#openSettings').parentNode!==$('#mobFloat'))$('#mobFloat').appendChild($('#openSettings'));
+    if($('#openPlus').parentNode!==$('#mobFloat'))$('#mobFloat').appendChild($('#openPlus'));
+  }else{
+    if($('#openSettings').parentNode!==homeSettings)homeSettings.insertBefore($('#openSettings'),nextSettings);
+    if($('#openPlus').parentNode!==homePlus)homePlus.insertBefore($('#openPlus'),nextPlus);
+  }
+}
+layoutButtons();
+mobileGo(0);
+window.addEventListener('resize',layoutButtons);
+var mtsx=0,mtsy=0,mOK=false;
+document.addEventListener('touchstart',function(e){
+  if(window.innerWidth>720||!e.touches.length)return;
+  mtsx=e.touches[0].clientX;mtsy=e.touches[0].clientY;mOK=true;
+},{passive:true});
+document.addEventListener('touchend',function(e){
+  if(!mOK||window.innerWidth>720){mOK=false;return}
+  mOK=false;
+  if(mobilePage===0)return;
+  var dx=e.changedTouches[0].clientX-mtsx,dy=e.changedTouches[0].clientY-mtsy;
+  if(Math.abs(dx)>50&&Math.abs(dx)>Math.abs(dy)*1.3)mobileGo(0);
+},{passive:true});
 function renderGroups(){
   api('/api/v1/groups').then(function(gs){
     groups=gs||[];
     var box=$('#groups');box.innerHTML='';
     var mine=groups.filter(function(g){return (g.members||[]).indexOf(nick)>=0||g.owner===nick});
-    if(!mine.length){box.innerHTML='<div style="padding:12px;color:var(--empty);font-size:12px">暂无群聊，点右上角 + 创建或加入</div>';renderJoinList(groups);return}
+    if(!mine.length){box.innerHTML='<div style="padding:12px;color:var(--empty);font-size:12px">暂无群聊，点「群聊」右侧 + 创建或加入</div>';renderJoinList(groups);return}
     mine.forEach(function(g){
       var el=document.createElement('div');
       el.className='dev'+(session.type==='group'&&session.id===g.id?' active':'');
       var pend=(g.owner===nick&&g.pendingCount>0)?' <span style="color:#f59e0b">待审'+g.pendingCount+'</span>':'';
       el.innerHTML='<span class="dot"></span><div>'+esc(g.name)+pend+'<small>'+esc(JT[g.joinType]||g.joinType)+' · '+g.memberCount+' 人</small></div>';
-      el.onclick=function(){selectSession('group',g.id,g.name)};
+      el.onclick=function(){selectSession('group',g.id,g.name);mobileGo(1)};
       box.appendChild(el);
     });
     renderJoinList(groups);
+    renderGroupBar();
   });
 }
+function curGroup(){return groups.filter(function(g){return g.id===session.id})[0]||null}
+function renderGroupBar(){
+  var bar=$('#groupBar'),nt=$('#groupNotice');
+  if(session.type!=='group'){bar.hidden=true;return}
+  var g=curGroup();
+  if(!g){bar.hidden=true;return}
+  bar.hidden=false;
+  if(g.notice){nt.hidden=false;nt.innerHTML='<b>群公告：</b>'+esc(g.notice)}else{nt.hidden=true}
+  $('#btnGroupManage').textContent='成员（'+g.memberCount+'）/ 群管理';
+}
+var gmCtx=null;
+function openGroupManage(){
+  var g=curGroup();if(!g)return;
+  gmCtx=g;
+  var isOwner=g.owner===nick,isAdmin=(g.admins||[]).indexOf(nick)>=0;
+  $('#gmTitle').textContent='群聊管理 · '+g.name;
+  $('#gmName').value=g.name;
+  $('#gmNotice').value=g.notice||'';
+  $('#gmNameRow').hidden=!(isOwner||isAdmin);
+  $('#gmNoticeBtnRow').hidden=!(isOwner||isAdmin);
+  $('#gmNotice').readOnly=!(isOwner||isAdmin);
+  $('#gmDisband').hidden=!isOwner;
+  $('#gmTip').textContent=isOwner?'你是群主，可任命管理员、改名、发公告与解散群聊':(isAdmin?'你是管理员，可改名与发公告':'本群成员，可查看群公告与成员列表');
+  renderGmMembers();
+  openModal('groupModal');
+}
+function renderGmMembers(){
+  var g=gmCtx;if(!g)return;
+  var box=$('#gmMembers');box.innerHTML='';
+  var isOwner=g.owner===nick;
+  (g.members||[]).forEach(function(u){
+    var role=u===g.owner?'群主':((g.admins||[]).indexOf(u)>=0?'管理员':'成员');
+    var el=document.createElement('div');el.className='join-row';
+    el.innerHTML='<div class="fn">'+esc(u)+(u===nick?'（我）':'')+'<small>'+role+'</small></div>';
+    if(isOwner&&u!==g.owner){
+      var b=document.createElement('button');b.className='ghost mini';
+      b.textContent=role==='管理员'?'撤销管理员':'设为管理员';
+      b.onclick=function(){gmManage('admin',{target:u,approve:role==='管理员'?'false':'true'})};
+      el.appendChild(b);
+    }
+    box.appendChild(el);
+  });
+}
+function gmManage(action,extra){
+  var g=gmCtx;if(!g)return;
+  var payload=Object.assign({action:action},extra||{});
+  api('/api/v1/groups/'+g.id+'/manage',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}).then(function(r){
+    if(!r.ok){$('#gmTip').textContent=r.message||r.error||'操作失败';return}
+    renderGroups();
+    if(action==='disband'){closeModal('groupModal');showNotice(r.message||'群聊已解散')}
+    else{openGroupManage();$('#gmTip').textContent=r.message||'操作成功'}
+  });
+}
+$('#btnGroupManage').onclick=openGroupManage;
+$('#gmRename').onclick=function(){var v=$('#gmName').value.trim();if(!v){$('#gmTip').textContent='群名不能为空';return}gmManage('rename',{name:v})};
+$('#gmNoticeBtn').onclick=function(){gmManage('notice',{notice:$('#gmNotice').value.trim()})};
+var confirmDisband=false;
+$('#gmDisband').onclick=function(){
+  if(!confirmDisband){confirmDisband=true;$('#gmDisband').textContent='再点一次确认解散';setTimeout(function(){confirmDisband=false;$('#gmDisband').textContent='解散群聊'},5000);return}
+  confirmDisband=false;$('#gmDisband').textContent='解散群聊';
+  gmManage('disband');
+};
 function renderJoinList(gs){
   var box=$('#joinList');box.innerHTML='';
   if(!gs||!gs.length){box.innerHTML='<div style="padding:14px;color:var(--empty);font-size:12px">暂无群聊</div>';return}
@@ -1354,9 +1674,10 @@ function renderJoinList(gs){
     box.appendChild(el);
   });
 }
-$('#openPlus').onclick=function(){$('#plusMenu').hidden=false};
-$('#btnCreate').onclick=function(){closeModal('plusMenu');$('#createTip').textContent='';$('#gName').value='';$('#gJoinType').value='free';syncJoinFields();$('#createModal').hidden=false};
-$('#btnJoin').onclick=function(){closeModal('plusMenu');api('/api/v1/groups').then(renderJoinList);$('#joinModal').hidden=false};
+$('#openPlus').onclick=togglePlusMenu;
+$('#btnCreate').onclick=function(){closePlusMenu();$('#createTip').textContent='';$('#gName').value='';$('#gJoinType').value='free';syncJoinFields();openModal('createModal')};
+$('#btnJoin').onclick=function(){closePlusMenu();api('/api/v1/groups').then(renderJoinList);openModal('joinModal')};
+$('#btnUploadPop').onclick=function(){closePlusMenu();$('#file').click()};
 function syncJoinFields(){var t=$('#gJoinType').value;$('#gChoiceRow').hidden=t!=='choice';$('#gAnswerRow').hidden=t!=='choice';$('#gQaRow').hidden=t!=='qa'}
 $('#gJoinType').onchange=syncJoinFields;
 $('#doCreate').onclick=function(){
@@ -1392,7 +1713,7 @@ function startJoin(g){
     $('#applyTitle').textContent='申请加入 · '+g.name;$('#applyDesc').textContent='提交后需等待群主响应';
     $('#applyAnswerRow').hidden=false;$('#applyAnswer').placeholder='选填申请理由';$('#doApply').textContent='提交申请';
   }
-  $('#applyModal').hidden=false;
+  openModal('applyModal');
 }
 function doJoin(answer){
   var g=joinCtx;if(!g)return;
@@ -1404,7 +1725,7 @@ function doJoin(answer){
 }
 $('#doApply').onclick=function(){doJoin($('#applyChoiceRow').hidden?$('#applyAnswer').value.trim():$('#applyChoice').value)};
 $('#applyAnswer').onkeydown=function(e){if(e.key==='Enter')$('#doApply').click()};
-$('#openReview').onclick=function(){closeModal('settings');renderReview();$('#reviewModal').hidden=false};
+$('#openReview').onclick=function(){closeModal('settings');renderReview();openModal('reviewModal')};
 function renderReview(){
   api('/api/v1/groups/pending').then(function(ps){
     var box=$('#reviewList');box.innerHTML='';
@@ -1434,27 +1755,13 @@ function connect(){
   es.addEventListener('recall',function(e){var r=JSON.parse(e.data);var el=document.querySelector('[data-id="'+r.id+'"]');if(el){el.className='msg recalled';el.innerHTML='<div class="meta">'+esc(r.by)+' 撤回了一条消息</div>'}});
   es.addEventListener('device',function(e){renderDevices()});
   es.addEventListener('file',function(e){renderFiles()});
-  es.addEventListener('groups',function(e){renderGroups()});
+  es.addEventListener('groups',function(e){renderGroups();if(!$('#groupModal').hidden&&$('#groupModal').classList.contains('show'))openGroupManage()});
+  es.addEventListener('group_notice',function(e){var d=JSON.parse(e.data);showNotice(d.by+(d.type==='rename'?' 将群改名为 ':' 更新了群公告：')+(d.value||'（清空）'))});
+  es.addEventListener('disband',function(e){var d=JSON.parse(e.data);if(session.type==='group'&&session.id===d.groupId){selectSession('all','','所有人');mobileGo(0);showNotice('群聊已解散：'+d.name)}});
   es.addEventListener('pending',function(e){renderGroups();if(!$('#reviewModal').hidden)renderReview()});
   es.addEventListener('reset',function(){$('#chat').innerHTML='';session={type:'all',id:'',name:'所有人'};$('#target').textContent='目标：所有人';renderDevices();renderFiles();renderGroups()});
 }
-if(localStorage.getItem('sl_token')){startApp()}else{$('#shell').hidden=true;$('#auth').hidden=false;setAuthMode('login')}
-/* 界面衔接：左右滑动切换 用户/消息/文件 三个面板 */
-(function(){
-  var panes=document.querySelectorAll('.pane');
-  var paneIdx=0;
-  function showPane(i){
-    paneIdx=(i+panes.length)%panes.length;
-    try{panes[paneIdx].scrollIntoView({behavior:'smooth',inline:'center',block:'nearest'})}catch(e){}
-  }
-  var tsx=0,tsy=0,tOK=false;
-  document.addEventListener('touchstart',function(e){tsx=e.touches[0].clientX;tsy=e.touches[0].clientY;tOK=true},{passive:true});
-  document.addEventListener('touchend',function(e){
-    if(!tOK)return;tOK=false;
-    var dx=e.changedTouches[0].clientX-tsx,dy=e.changedTouches[0].clientY-tsy;
-    if(Math.abs(dx)>60&&Math.abs(dx)>Math.abs(dy)*1.5)showPane(paneIdx+(dx<0?1:-1));
-  },{passive:true});
-})();
+if(localStorage.getItem('sl_token')){startApp()}else{$('#shell').hidden=true;showAuth();setAuthMode('login')}
 </script>
 </body>
 </html>
@@ -1490,13 +1797,11 @@ $script:AgentKeyFile = Join-Path $script:Base 'agent_key.txt'
 try { [IO.File]::WriteAllText($script:AgentKeyFile, $script:AgentKey, [Text.Encoding]::UTF8) } catch { W "警告：AI 助手密钥写入失败：$($_.Exception.Message)" }
 W "服务端口：$port（Win10 自带 PowerShell，账户存同目录 accounts.json）"
 W "本机 IP：$($ips -join '，')"
-W "本机访问地址：http://127.0.0.1:$port/"
+W "本机访问地址：http://0.0.0.0:$port/"
 foreach ($ip in $ips) { W "局域网访问地址：http://$ip`:$port/" }
 W 'AI 助手接口：已启用 /api/v1/agent/*，密钥见同目录 agent_key.txt（每次启动自动更换，仅 AI 助手使用）'
-W '日志已开启：中文公屏实时输出；数据仅存内存，退出即清空；按 Ctrl+C 停止服务'
+W '日志已开启：中文公屏实时输出；聊天记录以 SQL 明文保存于「聊天记录」目录；按 Ctrl+C 停止服务'
 W '------------------------------------------------------------------------'
-
-try { Start-Process "http://127.0.0.1:$port/" } catch {}
 
 $conns = New-Object System.Collections.Generic.List[object]
 try {
