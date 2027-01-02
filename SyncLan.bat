@@ -1019,6 +1019,9 @@ body.modal-open #shell,body.auth-open #shell{transform:translateX(-14%)}
 button{background:var(--blue);color:#fff;border:none;border-radius:8px;padding:9px 15px;font-size:13px;cursor:pointer}
 button:hover{opacity:.9}
 button.ghost{background:color-mix(in oklab,var(--blue) 16%,transparent);color:var(--blue)}
+button.danger{background:color-mix(in oklab,#f87171 16%,transparent);color:#f87171;border:1px solid color-mix(in oklab,#f87171 40%,transparent)}
+.dev>div{flex:1;min-width:0}
+.dev .disband-btn{flex:none;padding:3px 7px;font-size:11px;margin-left:4px}
 .up{padding:12px;border-bottom:1px solid color-mix(in oklab,var(--foreground) 10%,transparent)}
 .up label{display:block;border:1px dashed var(--dash);background:color-mix(in oklab,var(--blue) 10%,transparent);color:var(--blue);border-radius:8px;padding:16px 8px;text-align:center;font-size:13px;cursor:pointer}
 .up input{display:none}
@@ -1214,7 +1217,7 @@ button.ghost{background:color-mix(in oklab,var(--blue) 16%,transparent);color:va
 <div class="row"><label>群公告</label><textarea id="gmNotice" rows="3" maxlength="500" placeholder="输入群公告，留空则清空"></textarea><div class="row-in" id="gmNoticeBtnRow"><button class="mini" id="gmNoticeBtn">发布公告</button></div></div>
 <div class="row"><label>成员列表</label><div class="list" id="gmMembers"></div></div>
 <div class="hint" id="gmTip"></div>
-<div class="row-in"><button class="ghost mini" id="gmDisband">解散群聊</button></div>
+<div class="row-in"><button class="danger mini" id="gmDisband">解散群聊</button></div>
 </div>
 </div>
 </div>
@@ -1592,7 +1595,26 @@ function renderGroups(){
       var el=document.createElement('div');
       el.className='dev'+(session.type==='group'&&session.id===g.id?' active':'');
       var pend=(g.owner===nick&&g.pendingCount>0)?' <span style="color:#f59e0b">待审'+g.pendingCount+'</span>':'';
-      el.innerHTML='<span class="dot"></span><div>'+esc(g.name)+pend+'<small>'+esc(JT[g.joinType]||g.joinType)+' · '+g.memberCount+' 人</small></div>';
+      el.innerHTML='<span class="dot"></span><div>'+esc(g.name)+pend+'<small>'+esc(JT[g.joinType]||g.joinType)+' · '+(g.memberCount||(g.members||[]).length)+' 人</small></div>';
+      if(g.owner===nick){
+        var db=document.createElement('button');
+        db.className='ghost mini disband-btn';
+        db.textContent='解散';
+        db.title='解散群聊（仅群主）';
+        var armed=false,armTimer=null;
+        db.onclick=function(e){
+          e.stopPropagation();
+          if(!armed){armed=true;db.textContent='确认解散';db.className='danger mini disband-btn';clearTimeout(armTimer);armTimer=setTimeout(function(){armed=false;db.textContent='解散';db.className='ghost mini disband-btn'},5000);return}
+          armed=false;clearTimeout(armTimer);
+          api('/api/v1/groups/'+g.id+'/manage',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'disband'})}).then(function(r){
+            if(!r.ok){showNotice(r.message||r.error||'解散失败');renderGroups();return}
+            showNotice(r.message||'群聊已解散：'+g.name);
+            if(session.type==='group'&&session.id===g.id){selectSession('all','','所有人');mobileGo(0)}
+            renderGroups();
+          });
+        };
+        el.appendChild(db);
+      }
       el.onclick=function(){selectSession('group',g.id,g.name);mobileGo(1)};
       box.appendChild(el);
     });
@@ -1649,7 +1671,7 @@ function gmManage(action,extra){
   api('/api/v1/groups/'+g.id+'/manage',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}).then(function(r){
     if(!r.ok){$('#gmTip').textContent=r.message||r.error||'操作失败';return}
     renderGroups();
-    if(action==='disband'){closeModal('groupModal');showNotice(r.message||'群聊已解散')}
+    if(action==='disband'){closeModal('groupModal');if(session.type==='group'&&session.id===g.id){selectSession('all','','所有人');mobileGo(0)}showNotice(r.message||'群聊已解散')}
     else{openGroupManage();$('#gmTip').textContent=r.message||'操作成功'}
   });
 }
